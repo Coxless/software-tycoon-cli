@@ -62,7 +62,8 @@ pub fn sanitize_finite(value: f64, fallback: f64) -> f64 {
 }
 
 pub fn component_cost(base_cost: f64, owned: u32) -> Result<u64, String> {
-    let raw = base_cost * COST_GROWTH_RATE.powi(owned as i32);
+    let exp = i32::try_from(owned).map_err(|_| "overflow".to_owned())?;
+    let raw = base_cost * COST_GROWTH_RATE.powi(exp);
     if !raw.is_finite() || raw < 0.0 || raw > (u64::MAX as f64) {
         return Err("overflow".to_owned());
     }
@@ -356,6 +357,7 @@ mod tests {
         assert_eq!(component_cost(15.0, 0), Ok(15));
         assert_eq!(component_cost(15.0, 1), Ok(18)); // ceil(17.25)
         assert_eq!(component_cost(15.0, 2), Ok(20)); // ceil(19.8375)
+        assert_eq!(component_cost(15.0, u32::MAX), Err("overflow".to_owned()));
         assert_eq!(bulk_component_cost("01_linter", 15.0, 0, 2), Ok(33));
         assert_eq!(
             bulk_component_cost("01_linter", 15.0, 0, 0),

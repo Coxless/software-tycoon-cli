@@ -97,7 +97,7 @@ pub struct Incident {
 
 impl Incident {
     pub fn new(seq: u64, kind: IncidentKind, spawned_at_tick: u64) -> Self {
-        let id = format!("inc_{:04x}", (seq & 0xffff));
+        let id = format!("inc_{seq:04x}");
         let log_detail = kind.log_detail(&id);
         Self {
             id,

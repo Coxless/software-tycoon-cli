@@ -4,7 +4,8 @@ pub mod server;
 pub mod storage;
 
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -23,6 +24,20 @@ pub enum DaemonError {
     Storage(#[from] StorageError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+pub fn ensure_private_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
 }
 
 pub fn default_data_dir() -> PathBuf {

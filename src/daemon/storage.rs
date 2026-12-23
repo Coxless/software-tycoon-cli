@@ -1,10 +1,10 @@
-use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
+use crate::daemon::ensure_private_parent_dir;
 use crate::domain::GameState;
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -27,14 +27,7 @@ pub struct Storage {
 
 impl Storage {
     pub fn open(db_path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
+        ensure_private_parent_dir(db_path)?;
         let conn = Connection::open(db_path)?;
         Self::init(conn)
     }
@@ -102,7 +95,8 @@ impl Storage {
                 })
             }
             Some((_, payload)) => {
-                let state: GameState = serde_json::from_str(&payload)?;
+                let mut state: GameState = serde_json::from_str(&payload)?;
+                state.sanitize();
                 Ok(Some(state))
             }
         }
@@ -149,5 +143,42 @@ mod tests {
         assert!((loaded.ships - 123.5).abs() < 1e-9);
         assert!((loaded.total_ships - 456.75).abs() < 1e-9);
         assert_eq!(loaded.owned("01_linter"), 3);
+    }
+
+    #[test]
+    fn sanitize_normalizes_invalid_state_and_relative_parent_dir_succeeds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::domain::incidents::{Incident, IncidentKind, MAX_ACTIVE_INCIDENTS};
+        use crate::domain::state::{LogEntry, MAX_LOG_ENTRIES};
+
+        ensure_private_parent_dir(Path::new("state.db"))?;
+
+        let mut state = GameState::new();
+        state.ships = -10.0;
+        state.total_ships = f64::NAN;
+        state.build_queue = f64::INFINITY;
+        state.elapsed_secs = -1.0;
+        for i in 0..(MAX_LOG_ENTRIES + 5) {
+            state.recent_logs.push_back(LogEntry {
+                tick: i as u64,
+                level: "info".to_owned(),
+                message: format!("log {i}"),
+            });
+        }
+        for i in 0..(MAX_ACTIVE_INCIDENTS + 2) {
+            state
+                .active_incidents
+                .push(Incident::new(0x1_0000 + i as u64, IncidentKind::FlakyTest, 0));
+        }
+
+        state.sanitize();
+        assert_eq!(state.ships, 0.0);
+        assert_eq!(state.total_ships, 0.0);
+        assert_eq!(state.build_queue, 0.0);
+        assert_eq!(state.elapsed_secs, 0.0);
+        assert_eq!(state.recent_logs.len(), MAX_LOG_ENTRIES);
+        assert_eq!(state.active_incidents.len(), MAX_ACTIVE_INCIDENTS);
+        assert_eq!(state.active_incidents[0].id, "inc_10000");
+        Ok(())
     }
 }

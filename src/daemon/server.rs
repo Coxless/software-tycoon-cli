@@ -17,6 +17,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::info;
 
+use crate::daemon::ensure_private_parent_dir;
 use crate::daemon::game_loop::{DaemonState, FactoryEvent};
 use crate::domain::economy::{
     DomainError, apply_commit, build_snapshot, buy_component, buy_upgrade, resolve_incident,
@@ -284,16 +285,9 @@ pub fn build_router(ctx: AppContext) -> Router {
 }
 
 pub fn bind_unix_socket(socket_path: &Path) -> std::io::Result<UnixListener> {
-    if let Some(parent) = socket_path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
+    ensure_private_parent_dir(socket_path)?;
 
-    if socket_path.exists() {
+    if fs::symlink_metadata(socket_path).is_ok() {
         // Check if another daemon is already actively listening.
         if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
             return Err(std::io::Error::new(
@@ -318,11 +312,11 @@ pub async fn serve_unix(
     let app = build_router(ctx);
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = shutdown_rx.changed().await;
+            let _ = shutdown_rx.wait_for(|shutdown| *shutdown).await;
         })
         .await;
 
-    if socket_path.exists() {
+    if fs::symlink_metadata(socket_path).is_ok() {
         let _ = fs::remove_file(socket_path);
     }
     result

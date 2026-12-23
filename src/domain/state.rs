@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::incidents::Incident;
+use crate::domain::incidents::{Incident, MAX_ACTIVE_INCIDENTS};
 
 pub const MAX_LOG_ENTRIES: usize = 500;
 pub const BASE_COMMIT_POWER: f64 = 1.0;
@@ -213,6 +213,36 @@ impl GameState {
 
     pub fn owned(&self, component_id: &str) -> u32 {
         self.components.get(component_id).copied().unwrap_or(0)
+    }
+
+    /// Normalizes loaded or external state to enforce finite, non-negative, bounded invariants.
+    pub fn sanitize(&mut self) {
+        self.ships = if self.ships.is_finite() {
+            self.ships.max(0.0)
+        } else {
+            0.0
+        };
+        self.total_ships = if self.total_ships.is_finite() {
+            self.total_ships.max(0.0)
+        } else {
+            0.0
+        };
+        self.build_queue = if self.build_queue.is_finite() {
+            self.build_queue.max(0.0)
+        } else {
+            0.0
+        };
+        self.elapsed_secs = if self.elapsed_secs.is_finite() {
+            self.elapsed_secs.max(0.0)
+        } else {
+            0.0
+        };
+        while self.recent_logs.len() > MAX_LOG_ENTRIES {
+            let _ = self.recent_logs.pop_front();
+        }
+        if self.active_incidents.len() > MAX_ACTIVE_INCIDENTS {
+            self.active_incidents.truncate(MAX_ACTIVE_INCIDENTS);
+        }
     }
 
     pub fn push_log(&mut self, level: impl Into<String>, message: impl Into<String>) {
