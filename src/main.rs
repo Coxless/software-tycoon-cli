@@ -1,6 +1,7 @@
 mod client;
 mod daemon;
 mod domain;
+mod mcp;
 
 use std::io;
 use std::path::PathBuf;
@@ -35,6 +36,8 @@ enum Commands {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// Run the MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
+    Mcp,
     /// Show current factory state, pipeline throughput, and active incidents.
     Status,
     /// Manually commit and ship software (consumes 1 rate-limit token).
@@ -84,6 +87,13 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 error!("Fatal error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Mcp => match mcp::run(&client).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                error!("MCP server error: {err}");
                 ExitCode::FAILURE
             }
         },
