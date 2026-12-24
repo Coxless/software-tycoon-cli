@@ -1,9 +1,11 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Gauge, List, ListItem, Paragraph, Row, Sparkline, Table, Wrap,
+    Axis, Block, Borders, Cell, Chart, Dataset, Gauge, GraphType, List, ListItem, Paragraph, Row,
+    Sparkline, Table, Wrap,
 };
 
 use crate::domain::state::ComponentRole;
@@ -36,7 +38,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Header / KPIs
-            Constraint::Length(6), // Pipeline Gauge + SpS Sparkline
+            Constraint::Length(8), // Pipeline Gauge + Cumulative Ships Chart + SpS Sparkline
             Constraint::Min(10),   // Main workspace: Components/Upgrades | Incidents
             Constraint::Length(7), // Event/Build log
             Constraint::Length(2), // Footer / keybindings & status
@@ -154,7 +156,11 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &App) {
 fn render_telemetry(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .constraints([
+            Constraint::Percentage(34),
+            Constraint::Percentage(40),
+            Constraint::Percentage(26),
+        ])
         .split(area);
 
     // Left: Pipeline utilization gauge + queue info
@@ -223,6 +229,9 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, app: &App) {
     };
     frame.render_widget(Paragraph::new(queue_line), pipe_rows[1]);
 
+    // Middle: Cumulative Ships vs Time chart
+    render_ship_chart(frame, cols[1], app);
+
     // Right: SpS sparkline
     let spark_data = app.sps_sparkline_data();
     let max_sps = app
@@ -235,11 +244,75 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, app: &App) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::DarkGray))
-                .title(format!(" Throughput History (peak {max_sps:.2} SpS) ")),
+                .title(format!(" Throughput (peak {max_sps:.1} SpS) ")),
         )
         .data(&spark_data)
         .style(Style::default().fg(Color::Cyan));
-    frame.render_widget(spark, cols[1]);
+    frame.render_widget(spark, cols[2]);
+}
+
+fn render_ship_chart(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" Cumulative Ships Over Time ");
+
+    if app.ship_history.len() < 2 {
+        let placeholder = Paragraph::new("Collecting history points (every 5s)...").block(block);
+        frame.render_widget(placeholder, area);
+        return;
+    }
+
+    let x_min = app
+        .ship_history
+        .first()
+        .map_or(0.0, |(t, _)| *t);
+    let x_max = app
+        .ship_history
+        .last()
+        .map_or(1.0, |(t, _)| (*t).max(x_min + 1.0));
+    let y_min = app
+        .ship_history
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(f64::INFINITY, f64::min);
+    let y_min = if y_min.is_finite() { y_min } else { 0.0 };
+    let y_max = app
+        .ship_history
+        .iter()
+        .map(|(_, s)| *s)
+        .fold(0.0_f64, f64::max)
+        .max(y_min + 1.0);
+
+    let dataset = Dataset::default()
+        .name("total_ships")
+        .marker(symbols::Marker::Braille)
+        .graph_type(GraphType::Line)
+        .style(Style::default().fg(Color::Yellow))
+        .data(&app.ship_history);
+
+    let chart = Chart::new(vec![dataset])
+        .block(block)
+        .x_axis(
+            Axis::default()
+                .style(Style::default().fg(Color::DarkGray))
+                .bounds([x_min, x_max])
+                .labels(vec![
+                    Span::raw(format!("{x_min:.0}s")),
+                    Span::raw(format!("{x_max:.0}s")),
+                ]),
+        )
+        .y_axis(
+            Axis::default()
+                .style(Style::default().fg(Color::DarkGray))
+                .bounds([y_min, y_max])
+                .labels(vec![
+                    Span::raw(format!("{y_min:.0}")),
+                    Span::raw(format!("{y_max:.0}")),
+                ]),
+        );
+
+    frame.render_widget(chart, area);
 }
 
 fn render_workspace(frame: &mut Frame<'_>, area: Rect, app: &App) {

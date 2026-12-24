@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::client::{ClientError, UnixClient, encode_path_segment};
 use crate::daemon::game_loop::FactoryEvent;
-use crate::domain::state::StateSnapshot;
+use crate::domain::state::{HistoryPoint, StateSnapshot};
 
 fn write_json(value: &Value) -> Result<(), ClientError> {
     let mut out = io::stdout().lock();
@@ -54,8 +54,14 @@ pub async fn run_status(client: &UnixClient, json_output: bool) -> Result<(), Cl
     for comp in &snap.components {
         writeln!(
             out,
-            "  {:<18} {:<24} owned={:<4} next_cost={:<8} base_sps={:.2}",
-            comp.id, comp.name, comp.owned, comp.next_cost, comp.base_sps
+            "  {:<18} {:<24} owned={:<4} next_cost={:<8} eff_sps={:.2} (base {:.2}) cap={:.1}",
+            comp.id,
+            comp.name,
+            comp.owned,
+            comp.next_cost,
+            comp.effective_sps_per_unit,
+            comp.base_sps,
+            comp.capacity_per_unit
         )?;
     }
 
@@ -87,17 +93,69 @@ pub async fn run_status(client: &UnixClient, json_output: bool) -> Result<(), Cl
     Ok(())
 }
 
-pub async fn run_commit(client: &UnixClient, json_output: bool) -> Result<(), ClientError> {
-    let value = client.request_json(Method::POST, "/v1/commit", None).await?;
+pub async fn run_history(
+    client: &UnixClient,
+    limit: usize,
+    json_output: bool,
+) -> Result<(), ClientError> {
+    let path = format!("/v1/history?limit={limit}");
+    let value = client.request_json(Method::GET, &path, None).await?;
     if json_output {
         return write_json(&value);
     }
 
+    let points: Vec<HistoryPoint> = value
+        .get("points")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+
+    if points.is_empty() {
+        return write_line("No history points recorded yet.");
+    }
+
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "{:>10}  {:>14}  {:>12}  {:>10}  {:>5}",
+        "elapsed_s", "total_ships", "ships", "eff_sps", "inc"
+    )?;
+    for p in &points {
+        writeln!(
+            out,
+            "{:>10.1}  {:>14.2}  {:>12.2}  {:>10.2}  {:>5}",
+            p.elapsed_secs, p.total_ships, p.ships, p.effective_sps, p.incident_count
+        )?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+pub async fn run_commit(
+    client: &UnixClient,
+    count: u32,
+    json_output: bool,
+) -> Result<(), ClientError> {
+    if count == 0 {
+        return Err(ClientError::InvalidInput(
+            "count must be >= 1".to_owned(),
+        ));
+    }
+    let body = json!({ "count": count });
+    let value = client
+        .request_json(Method::POST, "/v1/commit", Some(&body))
+        .await?;
+    if json_output {
+        return write_json(&value);
+    }
+
+    let commits = value.get("commits").and_then(Value::as_u64).unwrap_or(1);
     let delta = value.get("delta_ships").and_then(Value::as_f64).unwrap_or(0.0);
     let ships = value.get("ships").and_then(Value::as_f64).unwrap_or(0.0);
     let total = value.get("total_ships").and_then(Value::as_f64).unwrap_or(0.0);
     write_line(&format!(
-        "Committed +{delta:.2} ships (ships={ships:.2}, total={total:.2})"
+        "Committed {commits}x (+{delta:.2} ships, ships={ships:.2}, total={total:.2})"
     ))
 }
 

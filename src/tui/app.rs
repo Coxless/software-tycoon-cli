@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 
-use crate::domain::state::StateSnapshot;
+use crate::domain::state::{HistoryPoint, StateSnapshot};
 
 pub const MAX_SPS_HISTORY: usize = 120;
+pub const MAX_SHIP_HISTORY: usize = 120;
 pub const MAX_LOG_LINES: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub struct LogLine {
 pub struct App {
     pub snapshot: Option<StateSnapshot>,
     pub sps_history: VecDeque<f64>,
+    pub ship_history: Vec<(f64, f64)>,
     pub logs: VecDeque<LogLine>,
     pub focus: FocusPanel,
     pub selected_component: usize,
@@ -63,6 +65,7 @@ impl App {
         let mut app = Self {
             snapshot: None,
             sps_history: VecDeque::with_capacity(MAX_SPS_HISTORY),
+            ship_history: Vec::with_capacity(MAX_SHIP_HISTORY),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             focus: FocusPanel::Components,
             selected_component: 0,
@@ -115,6 +118,18 @@ impl App {
         self.snapshot = Some(snap);
         self.daemon_online = true;
         self.clamp_selections();
+    }
+
+    pub fn set_ship_history(&mut self, points: &[HistoryPoint]) {
+        self.ship_history = points
+            .iter()
+            .filter(|p| p.elapsed_secs.is_finite() && p.total_ships.is_finite())
+            .map(|p| (p.elapsed_secs.max(0.0), p.total_ships.max(0.0)))
+            .collect();
+        if self.ship_history.len() > MAX_SHIP_HISTORY {
+            let drain_count = self.ship_history.len() - MAX_SHIP_HISTORY;
+            self.ship_history.drain(0..drain_count);
+        }
     }
 
     pub fn push_log(&mut self, source: &str, level: &str, message: impl Into<String>) {
@@ -373,6 +388,10 @@ mod tests {
                     owned: 1,
                     next_cost: 18,
                     base_sps: 0.2,
+                    effective_sps_per_unit: 0.2,
+                    capacity_per_unit: 0.0,
+                    stability_bonus: 0.0,
+                    auto_recovery_per_sec: 0.0,
                     role: ComponentRole::Quality,
                 },
                 ComponentSnapshot {
@@ -381,6 +400,10 @@ mod tests {
                     owned: 0,
                     next_cost: 60,
                     base_sps: 0.0,
+                    effective_sps_per_unit: 0.0,
+                    capacity_per_unit: 7.0,
+                    stability_bonus: 0.0,
+                    auto_recovery_per_sec: 0.0,
                     role: ComponentRole::Capacity,
                 },
             ],

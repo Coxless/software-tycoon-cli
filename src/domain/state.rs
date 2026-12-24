@@ -291,7 +291,25 @@ pub struct ComponentSnapshot {
     pub owned: u32,
     pub next_cost: u64,
     pub base_sps: f64,
+    #[serde(default)]
+    pub effective_sps_per_unit: f64,
+    #[serde(default)]
+    pub capacity_per_unit: f64,
+    #[serde(default)]
+    pub stability_bonus: f64,
+    #[serde(default)]
+    pub auto_recovery_per_sec: f64,
     pub role: ComponentRole,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryPoint {
+    pub ts: i64,
+    pub elapsed_secs: f64,
+    pub total_ships: f64,
+    pub ships: f64,
+    pub effective_sps: f64,
+    pub incident_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

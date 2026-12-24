@@ -5,6 +5,12 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use tracing::warn;
 
 use crate::client::{ClientError, UnixClient, encode_path_segment};
+use crate::daemon::game_loop::FactoryEvent;
+use crate::daemon::server::{AppContext, DEFAULT_HISTORY_LIMIT, make_state_summary};
+use crate::daemon::storage::MAX_HISTORY_ROWS;
+use crate::domain::economy::{
+    apply_commit, build_snapshot, buy_component, buy_upgrade, resolve_incident, sanitize_finite,
+};
 use crate::domain::incidents::INCIDENT_ACTIONS;
 use crate::domain::state::StateSnapshot;
 
@@ -187,7 +193,25 @@ fn tool_client_error(err: ClientError) -> Value {
     tool_text_result(err.to_string(), true)
 }
 
+#[derive(Clone, Copy)]
+enum McpBackend<'a> {
+    Client(&'a UnixClient),
+    Direct(&'a AppContext),
+}
+
+fn tool_error(message: impl Into<String>) -> Value {
+    tool_text_result(message.into(), true)
+}
+
 pub async fn handle_message(client: &UnixClient, raw: &str) -> Option<Value> {
+    handle_message_with_backend(McpBackend::Client(client), raw).await
+}
+
+pub async fn handle_message_direct(ctx: &AppContext, raw: &str) -> Option<Value> {
+    handle_message_with_backend(McpBackend::Direct(ctx), raw).await
+}
+
+async fn handle_message_with_backend(backend: McpBackend<'_>, raw: &str) -> Option<Value> {
     let parsed: Value = match serde_json::from_str(raw) {
         Ok(val) => val,
         Err(err) => {
@@ -240,9 +264,9 @@ pub async fn handle_message(client: &UnixClient, raw: &str) -> Option<Value> {
         "initialize" => jsonrpc_result(id, handle_initialize()),
         "ping" => jsonrpc_result(id, json!({})),
         "tools/list" => jsonrpc_result(id, handle_tools_list()),
-        "tools/call" => handle_tools_call(client, id, params).await,
+        "tools/call" => handle_tools_call(backend, id, params).await,
         "resources/list" => jsonrpc_result(id, handle_resources_list()),
-        "resources/read" => handle_resources_read(client, id, params).await,
+        "resources/read" => handle_resources_read(backend, id, params).await,
         _ => jsonrpc_error(
             id,
             ERR_METHOD_NOT_FOUND,
@@ -281,10 +305,34 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "ship_commit",
-                "description": "Manually commit and ship software (consumes 1 rate-limit token).",
+                "description": "Manually commit and ship software (consumes 1 rate-limit token per commit, up to `count`).",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "count": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                            "description": "Maximum number of commits to execute using available rate-limit tokens (default: 1)."
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "get_history",
+                "description": "Get time-series history of cumulative total_ships, ships, effective_sps, and incident counts.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_HISTORY_ROWS,
+                            "default": DEFAULT_HISTORY_LIMIT,
+                            "description": "Maximum number of latest history points to return."
+                        }
+                    },
                     "additionalProperties": false
                 }
             },
@@ -348,32 +396,148 @@ fn handle_tools_list() -> Value {
     })
 }
 
-async fn handle_tools_call(client: &UnixClient, id: Value, params: Option<&Value>) -> Value {
+async fn fetch_state_snapshot(backend: McpBackend<'_>) -> Result<StateSnapshot, String> {
+    match backend {
+        McpBackend::Client(client) => {
+            let value = client
+                .request_json(Method::GET, "/v1/state", None)
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::from_value::<StateSnapshot>(value)
+                .map_err(|err| format!("invalid state response from daemon: {err}"))
+        }
+        McpBackend::Direct(ctx) => {
+            let mut guard = ctx.state.lock().await;
+            if !guard.rate_limiter.try_consume(1.0) {
+                return Err(
+                    "rate limit exceeded; retry after refill or subscribe to /v1/events/stream"
+                        .to_owned(),
+                );
+            }
+            let rl = guard.rate_limiter.snapshot();
+            Ok(build_snapshot(&guard.game, rl))
+        }
+    }
+}
+
+async fn handle_tools_call(backend: McpBackend<'_>, id: Value, params: Option<&Value>) -> Value {
     let Some(params_obj) = params.and_then(Value::as_object) else {
         return jsonrpc_error(id, ERR_INVALID_PARAMS, "tools/call requires params object");
     };
     let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(id, ERR_INVALID_PARAMS, "tools/call requires string name");
     };
-    let args = params_obj
-        .get("arguments")
-        .and_then(Value::as_object);
+    let args = params_obj.get("arguments").and_then(Value::as_object);
 
     match tool_name {
-        "get_factory_status" => match client.request_json(Method::GET, "/v1/state", None).await {
-            Ok(value) => match serde_json::from_value::<StateSnapshot>(value) {
-                Ok(snap) => jsonrpc_result(id, tool_json_result(&concise_state_json(&snap))),
-                Err(err) => jsonrpc_result(
-                    id,
-                    tool_text_result(format!("invalid state response from daemon: {err}"), true),
-                ),
-            },
-            Err(err) => jsonrpc_result(id, tool_client_error(err)),
+        "get_factory_status" => match fetch_state_snapshot(backend).await {
+            Ok(snap) => jsonrpc_result(id, tool_json_result(&concise_state_json(&snap))),
+            Err(err) => jsonrpc_result(id, tool_error(err)),
         },
-        "ship_commit" => match client.request_json(Method::POST, "/v1/commit", None).await {
-            Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
-            Err(err) => jsonrpc_result(id, tool_client_error(err)),
-        },
+        "get_history" => {
+            let limit = match args.and_then(|a| a.get("limit")) {
+                None => DEFAULT_HISTORY_LIMIT,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n >= 1 => n.min(MAX_HISTORY_ROWS),
+                    _ => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "get_history argument `limit` must be an integer >= 1",
+                        );
+                    }
+                },
+            };
+            match backend {
+                McpBackend::Client(client) => {
+                    let path = format!("/v1/history?limit={limit}");
+                    match client.request_json(Method::GET, &path, None).await {
+                        Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
+                        Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                    }
+                }
+                McpBackend::Direct(ctx) => {
+                    {
+                        let mut guard = ctx.state.lock().await;
+                        if !guard.rate_limiter.try_consume(1.0) {
+                            return jsonrpc_result(
+                                id,
+                                tool_error("rate limit exceeded; retry after refill"),
+                            );
+                        }
+                    }
+                    match ctx.storage.lock().await.load_history(limit) {
+                        Ok(points) => jsonrpc_result(id, tool_json_result(&json!({ "points": points }))),
+                        Err(err) => jsonrpc_result(id, tool_error(format!("history error: {err}"))),
+                    }
+                }
+            }
+        }
+        "ship_commit" => {
+            let count = match args.and_then(|a| a.get("count")) {
+                None => 1u32,
+                Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(n) if n >= 1 => n,
+                    _ => {
+                        return jsonrpc_error(
+                            id,
+                            ERR_INVALID_PARAMS,
+                            "ship_commit argument `count` must be an integer >= 1",
+                        );
+                    }
+                },
+            };
+            match backend {
+                McpBackend::Client(client) => {
+                    let body = json!({ "count": count });
+                    match client
+                        .request_json(Method::POST, "/v1/commit", Some(&body))
+                        .await
+                    {
+                        Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
+                        Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                    }
+                }
+                McpBackend::Direct(ctx) => {
+                    let (commits, delta, ships, total_ships, rl) = {
+                        let mut guard = ctx.state.lock().await;
+                        if !guard.rate_limiter.try_consume(1.0) {
+                            return jsonrpc_result(
+                                id,
+                                tool_error("rate limit exceeded; retry after refill"),
+                            );
+                        }
+                        let mut performed: u32 = 1;
+                        let mut total_delta = apply_commit(&mut guard.game);
+                        while performed < count && guard.rate_limiter.try_consume(1.0) {
+                            total_delta += apply_commit(&mut guard.game);
+                            performed = performed.saturating_add(1);
+                        }
+                        (
+                            performed,
+                            sanitize_finite(total_delta, 0.0),
+                            guard.game.ships,
+                            guard.game.total_ships,
+                            guard.rate_limiter.snapshot(),
+                        )
+                    };
+                    let _ = ctx.events_tx.send(FactoryEvent::Commit {
+                        delta_ships: delta,
+                        ships,
+                    });
+                    jsonrpc_result(
+                        id,
+                        tool_json_result(&json!({
+                            "commits": commits,
+                            "delta_ships": delta,
+                            "ships": ships,
+                            "total_ships": total_ships,
+                            "rate_limit": rl,
+                        })),
+                    )
+                }
+            }
+        }
         "buy_component" => {
             let Some(args) = args else {
                 return jsonrpc_error(
@@ -402,17 +566,55 @@ async fn handle_tools_call(client: &UnixClient, id: Value, params: Option<&Value
                     }
                 },
             };
-            let encoded_id = match encode_path_segment(comp_id) {
-                Ok(s) => s,
-                Err(err) => {
-                    return jsonrpc_error(id, ERR_INVALID_PARAMS, err.to_string());
+            match backend {
+                McpBackend::Client(client) => {
+                    let encoded_id = match encode_path_segment(comp_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return jsonrpc_error(id, ERR_INVALID_PARAMS, err.to_string());
+                        }
+                    };
+                    let path = format!("/v1/components/{encoded_id}/buy");
+                    let body = json!({ "count": count });
+                    match client.request_json(Method::POST, &path, Some(&body)).await {
+                        Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
+                        Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                    }
                 }
-            };
-            let path = format!("/v1/components/{encoded_id}/buy");
-            let body = json!({ "count": count });
-            match client.request_json(Method::POST, &path, Some(&body)).await {
-                Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
-                Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                McpBackend::Direct(ctx) => {
+                    let res = {
+                        let mut guard = ctx.state.lock().await;
+                        if !guard.rate_limiter.try_consume(1.0) {
+                            return jsonrpc_result(
+                                id,
+                                tool_error("rate limit exceeded; retry after refill"),
+                            );
+                        }
+                        buy_component(&mut guard.game, comp_id, count)
+                            .map(|cost| (cost, guard.game.ships, make_state_summary(&guard)))
+                    };
+                    match res {
+                        Ok((cost, ships_remaining, summary)) => {
+                            let _ = ctx.events_tx.send(FactoryEvent::Purchase {
+                                kind: "component".to_owned(),
+                                id: comp_id.to_owned(),
+                                count,
+                                cost,
+                            });
+                            jsonrpc_result(
+                                id,
+                                tool_json_result(&json!({
+                                    "id": comp_id,
+                                    "count": count,
+                                    "cost": cost,
+                                    "ships_remaining": ships_remaining,
+                                    "summary": summary,
+                                })),
+                            )
+                        }
+                        Err(err) => jsonrpc_result(id, tool_error(err.to_string())),
+                    }
+                }
             }
         }
         "upgrade_component" => {
@@ -430,16 +632,54 @@ async fn handle_tools_call(client: &UnixClient, id: Value, params: Option<&Value
                     "upgrade_component requires string argument `id`",
                 );
             };
-            let encoded_id = match encode_path_segment(upg_id) {
-                Ok(s) => s,
-                Err(err) => {
-                    return jsonrpc_error(id, ERR_INVALID_PARAMS, err.to_string());
+            match backend {
+                McpBackend::Client(client) => {
+                    let encoded_id = match encode_path_segment(upg_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return jsonrpc_error(id, ERR_INVALID_PARAMS, err.to_string());
+                        }
+                    };
+                    let path = format!("/v1/upgrades/{encoded_id}/buy");
+                    match client.request_json(Method::POST, &path, None).await {
+                        Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
+                        Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                    }
                 }
-            };
-            let path = format!("/v1/upgrades/{encoded_id}/buy");
-            match client.request_json(Method::POST, &path, None).await {
-                Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
-                Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                McpBackend::Direct(ctx) => {
+                    let res = {
+                        let mut guard = ctx.state.lock().await;
+                        if !guard.rate_limiter.try_consume(1.0) {
+                            return jsonrpc_result(
+                                id,
+                                tool_error("rate limit exceeded; retry after refill"),
+                            );
+                        }
+                        buy_upgrade(&mut guard.game, upg_id)
+                            .map(|cost| (cost, guard.game.ships, make_state_summary(&guard)))
+                    };
+                    match res {
+                        Ok((cost, ships_remaining, summary)) => {
+                            let _ = ctx.events_tx.send(FactoryEvent::Purchase {
+                                kind: "upgrade".to_owned(),
+                                id: upg_id.to_owned(),
+                                count: 1,
+                                cost,
+                            });
+                            jsonrpc_result(
+                                id,
+                                tool_json_result(&json!({
+                                    "id": upg_id,
+                                    "count": 1,
+                                    "cost": cost,
+                                    "ships_remaining": ships_remaining,
+                                    "summary": summary,
+                                })),
+                            )
+                        }
+                        Err(err) => jsonrpc_result(id, tool_error(err.to_string())),
+                    }
+                }
             }
         }
         "resolve_incident" => {
@@ -464,17 +704,56 @@ async fn handle_tools_call(client: &UnixClient, id: Value, params: Option<&Value
                     "resolve_incident requires string argument `action`",
                 );
             };
-            let encoded_id = match encode_path_segment(incident_id) {
-                Ok(s) => s,
-                Err(err) => {
-                    return jsonrpc_error(id, ERR_INVALID_PARAMS, err.to_string());
+            match backend {
+                McpBackend::Client(client) => {
+                    let encoded_id = match encode_path_segment(incident_id) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return jsonrpc_error(id, ERR_INVALID_PARAMS, err.to_string());
+                        }
+                    };
+                    let path = format!("/v1/incidents/{encoded_id}/resolve");
+                    let body = json!({ "action": action });
+                    match client.request_json(Method::POST, &path, Some(&body)).await {
+                        Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
+                        Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                    }
                 }
-            };
-            let path = format!("/v1/incidents/{encoded_id}/resolve");
-            let body = json!({ "action": action });
-            match client.request_json(Method::POST, &path, Some(&body)).await {
-                Ok(value) => jsonrpc_result(id, tool_json_result(&value)),
-                Err(err) => jsonrpc_result(id, tool_client_error(err)),
+                McpBackend::Direct(ctx) => {
+                    let res = {
+                        let mut guard = ctx.state.lock().await;
+                        if !guard.rate_limiter.try_consume(1.0) {
+                            return jsonrpc_result(
+                                id,
+                                tool_error("rate limit exceeded; retry after refill"),
+                            );
+                        }
+                        resolve_incident(&mut guard.game, incident_id, action)
+                            .map(|outcome| (outcome, make_state_summary(&guard)))
+                    };
+                    match res {
+                        Ok((outcome, summary)) => {
+                            if outcome.resolved {
+                                let _ = ctx.events_tx.send(FactoryEvent::IncidentResolved {
+                                    id: outcome.incident_id.clone(),
+                                    action: outcome.action.clone(),
+                                    auto: false,
+                                });
+                            }
+                            jsonrpc_result(
+                                id,
+                                tool_json_result(&json!({
+                                    "incident_id": outcome.incident_id,
+                                    "action": outcome.action,
+                                    "resolved": outcome.resolved,
+                                    "message": outcome.message,
+                                    "summary": summary,
+                                })),
+                            )
+                        }
+                        Err(err) => jsonrpc_result(id, tool_error(err.to_string())),
+                    }
+                }
             }
         }
         _ => jsonrpc_error(id, ERR_INVALID_PARAMS, format!("unknown tool: {tool_name}")),
@@ -530,7 +809,7 @@ fn handle_resources_list() -> Value {
     })
 }
 
-async fn handle_resources_read(client: &UnixClient, id: Value, params: Option<&Value>) -> Value {
+async fn handle_resources_read(backend: McpBackend<'_>, id: Value, params: Option<&Value>) -> Value {
     let Some(uri) = params
         .and_then(Value::as_object)
         .and_then(|obj| obj.get("uri"))
@@ -547,19 +826,9 @@ async fn handle_resources_read(client: &UnixClient, id: Value, params: Option<&V
         );
     }
 
-    let raw_state = match client.request_json(Method::GET, "/v1/state", None).await {
-        Ok(value) => value,
-        Err(err) => return jsonrpc_error(id, ERR_INTERNAL_ERROR, err.to_string()),
-    };
-    let snap: StateSnapshot = match serde_json::from_value(raw_state) {
+    let snap: StateSnapshot = match fetch_state_snapshot(backend).await {
         Ok(s) => s,
-        Err(err) => {
-            return jsonrpc_error(
-                id,
-                ERR_INTERNAL_ERROR,
-                format!("invalid state response from daemon: {err}"),
-            );
-        }
+        Err(err) => return jsonrpc_error(id, ERR_INTERNAL_ERROR, err),
     };
 
     let text = match uri {
@@ -651,9 +920,14 @@ mod tests {
             game,
             RateLimiter::new(50.0, 0.0),
         )));
+        let storage = Arc::new(Mutex::new(crate::daemon::storage::Storage::open_in_memory()?));
         let (events_tx, _) = broadcast::channel(16);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let ctx = AppContext { state, events_tx };
+        let ctx = AppContext {
+            state,
+            storage,
+            events_tx,
+        };
         let sock_for_task = sock_path.clone();
         let handle =
             tokio::spawn(async move { serve_unix(listener, &sock_for_task, ctx, shutdown_rx).await });
@@ -687,7 +961,7 @@ mod tests {
         let tool_list = tools["result"]["tools"]
             .as_array()
             .ok_or("tools must be array")?;
-        assert_eq!(tool_list.len(), 5);
+        assert_eq!(tool_list.len(), 6);
 
         let resources = handle_message(
             &client,

@@ -319,10 +319,12 @@ mod tests {
             game,
             RateLimiter::new(5.0, 0.0),
         )));
+        let storage = Arc::new(Mutex::new(crate::daemon::storage::Storage::open_in_memory()?));
         let (events_tx, _) = broadcast::channel(16);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ctx = AppContext {
             state,
+            storage,
             events_tx: events_tx.clone(),
         };
         let sock_for_task = sock_path.clone();
@@ -384,10 +386,12 @@ mod tests {
             GameState::new(),
             RateLimiter::new(10.0, 0.0),
         )));
+        let storage = Arc::new(Mutex::new(crate::daemon::storage::Storage::open_in_memory()?));
         let (events_tx, _) = broadcast::channel(16);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let ctx = AppContext {
             state,
+            storage,
             events_tx: events_tx.clone(),
         };
         let sock_for_task = sock_path.clone();

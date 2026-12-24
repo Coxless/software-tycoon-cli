@@ -290,17 +290,31 @@ pub fn resolve_incident(
 
 pub fn build_snapshot(state: &GameState, rate_limit: RateLimitSnapshot) -> StateSnapshot {
     let metrics = compute_metrics(state);
+    let ci_mult = upgrade_multiplier(state, UpgradeEffect::CiCapacityMultiplier);
+    let agent_mult = upgrade_multiplier(state, UpgradeEffect::AgentGenerationMultiplier);
     let components = COMPONENT_CATALOG
         .iter()
         .map(|def| {
             let owned = state.owned(def.id);
             let next_cost = component_cost(def.base_cost, owned).unwrap_or(u64::MAX);
+            let gen_factor = match def.id {
+                "04_coding_agent" | "05_orchestrator" => agent_mult,
+                _ => 1.0,
+            };
+            let cap_factor = match def.id {
+                "02_ci_runner" => ci_mult,
+                _ => 1.0,
+            };
             ComponentSnapshot {
                 id: def.id.to_owned(),
                 name: def.name.to_owned(),
                 owned,
                 next_cost,
                 base_sps: def.base_sps,
+                effective_sps_per_unit: sanitize_finite(def.base_sps * gen_factor, 0.0),
+                capacity_per_unit: sanitize_finite(def.base_capacity * cap_factor, 0.0),
+                stability_bonus: def.stability_bonus,
+                auto_recovery_per_sec: def.auto_recovery_rate,
                 role: def.role,
             }
         })

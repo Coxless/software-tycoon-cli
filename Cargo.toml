@@ -3,6 +3,7 @@ name = "software-tycoon-cli"
 version = "0.1.0"
 edition = "2024"
 description = "AI-agent-friendly terminal idle game and software factory simulation"
+license = "MIT"
 
 [[bin]]
 name = "st"

@@ -19,10 +19,11 @@ use thiserror::Error;
 use tokio::time::Instant;
 
 use crate::client::{ClientError, UnixClient, encode_path_segment};
-use crate::domain::state::StateSnapshot;
+use crate::domain::state::{HistoryPoint, StateSnapshot};
 use crate::tui::app::{App, FocusPanel};
 
 pub const REFRESH_INTERVAL_MS: u64 = 1000;
+pub const HISTORY_REFRESH_EVERY: u32 = 5;
 pub const INPUT_POLL_MS: u64 = 50;
 
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -84,6 +85,8 @@ pub async fn run(client: &UnixClient) -> Result<(), TuiError> {
 
     // Initial fetch before entering the main loop.
     refresh_state(client, &mut app).await;
+    refresh_history(client, &mut app).await;
+    let mut refresh_count: u32 = 0;
     let mut next_refresh = Instant::now() + Duration::from_millis(REFRESH_INTERVAL_MS);
     let mut force_refresh = false;
 
@@ -103,12 +106,27 @@ pub async fn run(client: &UnixClient) -> Result<(), TuiError> {
 
         if force_refresh || Instant::now() >= next_refresh {
             refresh_state(client, &mut app).await;
+            refresh_count = refresh_count.saturating_add(1);
+            if refresh_count.is_multiple_of(HISTORY_REFRESH_EVERY) {
+                refresh_history(client, &mut app).await;
+            }
             force_refresh = false;
             next_refresh = Instant::now() + Duration::from_millis(REFRESH_INTERVAL_MS);
         }
     }
 
     Ok(())
+}
+
+async fn refresh_history(client: &UnixClient, app: &mut App) {
+    if let Ok(value) = client
+        .request_json(Method::GET, "/v1/history?limit=120", None)
+        .await
+        && let Some(raw_points) = value.get("points").cloned()
+        && let Ok(points) = serde_json::from_value::<Vec<HistoryPoint>>(raw_points)
+    {
+        app.set_ship_history(&points);
+    }
 }
 
 async fn refresh_state(client: &UnixClient, app: &mut App) {

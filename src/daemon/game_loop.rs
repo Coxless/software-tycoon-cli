@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast, watch};
@@ -10,6 +10,7 @@ use crate::daemon::rate_limit::RateLimiter;
 use crate::daemon::storage::Storage;
 use crate::domain::GameState;
 use crate::domain::economy::advance_tick;
+use crate::domain::state::HistoryPoint;
 
 pub const TICK_INTERVAL_MS: u64 = 100;
 pub const SAVE_EVERY_TICKS: u64 = 50; // every 5 seconds
@@ -117,8 +118,24 @@ pub async fn run_game_loop(
                 if ticks_since_save >= SAVE_EVERY_TICKS {
                     ticks_since_save = 0;
                     let snapshot = state.lock().await.game.clone();
-                    if let Err(err) = storage.lock().await.save(&snapshot) {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let point = HistoryPoint {
+                        ts,
+                        elapsed_secs: snapshot.elapsed_secs,
+                        total_ships: snapshot.total_ships,
+                        ships: snapshot.ships,
+                        effective_sps: outcome.metrics.effective_sps,
+                        incident_count: u32::try_from(snapshot.active_incidents.len()).unwrap_or(0),
+                    };
+                    let mut store = storage.lock().await;
+                    if let Err(err) = store.save(&snapshot) {
                         warn!("Periodic state save failed: {err}");
+                    }
+                    if let Err(err) = store.record_history(&point) {
+                        warn!("Periodic history record failed: {err}");
                     }
                 }
             }

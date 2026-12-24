@@ -1,17 +1,18 @@
 use std::convert::Infallible;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Mutex, broadcast, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
@@ -19,15 +20,21 @@ use tracing::info;
 
 use crate::daemon::ensure_private_parent_dir;
 use crate::daemon::game_loop::{DaemonState, FactoryEvent};
+use crate::daemon::storage::{MAX_HISTORY_ROWS, Storage};
 use crate::domain::economy::{
-    DomainError, apply_commit, build_snapshot, buy_component, buy_upgrade, resolve_incident,
+    DomainError, apply_commit, build_snapshot, buy_component, buy_upgrade, compute_metrics,
+    resolve_incident, sanitize_finite,
 };
+use crate::domain::state::RateLimitSnapshot;
+use crate::mcp::server::{MAX_MESSAGE_BYTES, handle_message_direct};
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+pub const DEFAULT_HISTORY_LIMIT: usize = 200;
 
 #[derive(Clone)]
 pub struct AppContext {
     pub state: Arc<Mutex<DaemonState>>,
+    pub storage: Arc<Mutex<Storage>>,
     pub events_tx: broadcast::Sender<FactoryEvent>,
 }
 
@@ -36,11 +43,48 @@ struct ErrorBody {
     error: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StateSummary {
+    pub ships: f64,
+    pub effective_sps: f64,
+    pub raw_generation_sps: f64,
+    pub pipeline_capacity_sps: f64,
+    pub build_queue: f64,
+    pub incident_multiplier: f64,
+    pub active_incidents_count: usize,
+}
+
+pub fn make_state_summary(guard: &DaemonState) -> StateSummary {
+    let metrics = compute_metrics(&guard.game);
+    StateSummary {
+        ships: sanitize_finite(guard.game.ships, 0.0),
+        effective_sps: metrics.effective_sps,
+        raw_generation_sps: metrics.raw_generation_sps,
+        pipeline_capacity_sps: metrics.pipeline_capacity_sps,
+        build_queue: sanitize_finite(guard.game.build_queue, 0.0),
+        incident_multiplier: metrics.incident_multiplier,
+        active_incidents_count: guard.game.active_incidents.len(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitRequest {
+    #[serde(default = "default_buy_count")]
+    count: u32,
+}
+
 #[derive(Debug, Serialize)]
 struct CommitResponse {
+    commits: u32,
     delta_ships: f64,
     ships: f64,
     total_ships: f64,
+    rate_limit: RateLimitSnapshot,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +103,7 @@ struct BuyResponse {
     count: u32,
     cost: u64,
     ships_remaining: f64,
+    summary: StateSummary,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +117,7 @@ struct ResolveIncidentResponse {
     action: String,
     resolved: bool,
     message: String,
+    summary: StateSummary,
 }
 
 fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
@@ -120,14 +166,46 @@ async fn get_state(State(ctx): State<AppContext>) -> Response {
     (StatusCode::OK, Json(snapshot)).into_response()
 }
 
-async fn post_commit(State(ctx): State<AppContext>) -> Response {
-    let (delta, ships, total_ships) = {
-        let mut guard = ctx.state.lock().await;
-        if let Some(resp) = try_consume_token(&mut guard) {
-            return resp;
+async fn post_commit(
+    State(ctx): State<AppContext>,
+    body: axum::body::Bytes,
+) -> Response {
+    let requested = if body.is_empty() {
+        1u32
+    } else {
+        match serde_json::from_slice::<CommitRequest>(&body) {
+            Ok(req) if req.count >= 1 => req.count,
+            Ok(_) => {
+                return json_error(StatusCode::BAD_REQUEST, "commit count must be >= 1");
+            }
+            Err(err) => {
+                return json_error(StatusCode::BAD_REQUEST, format!("invalid json: {err}"));
+            }
         }
-        let delta = apply_commit(&mut guard.game);
-        (delta, guard.game.ships, guard.game.total_ships)
+    };
+
+    let (commits, delta, ships, total_ships, rate_limit) = {
+        let mut guard = ctx.state.lock().await;
+        if !guard.rate_limiter.try_consume(1.0) {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate limit exceeded; retry after refill or subscribe to /v1/events/stream",
+            );
+        }
+        let mut performed: u32 = 1;
+        let mut total_delta = apply_commit(&mut guard.game);
+        while performed < requested && guard.rate_limiter.try_consume(1.0) {
+            total_delta += apply_commit(&mut guard.game);
+            performed = performed.saturating_add(1);
+        }
+        let rl = guard.rate_limiter.snapshot();
+        (
+            performed,
+            sanitize_finite(total_delta, 0.0),
+            guard.game.ships,
+            guard.game.total_ships,
+            rl,
+        )
     };
     let _ = ctx.events_tx.send(FactoryEvent::Commit {
         delta_ships: delta,
@@ -136,12 +214,42 @@ async fn post_commit(State(ctx): State<AppContext>) -> Response {
     (
         StatusCode::OK,
         Json(CommitResponse {
+            commits,
             delta_ships: delta,
             ships,
             total_ships,
+            rate_limit,
         }),
     )
         .into_response()
+}
+
+async fn get_history(
+    State(ctx): State<AppContext>,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
+    {
+        let mut guard = ctx.state.lock().await;
+        if let Some(resp) = try_consume_token(&mut guard) {
+            return resp;
+        }
+    }
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_HISTORY_LIMIT)
+        .clamp(1, MAX_HISTORY_ROWS);
+    let points = ctx.storage.lock().await.load_history(limit);
+    match points {
+        Ok(points) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "points": points })),
+        )
+            .into_response(),
+        Err(err) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to load history: {err}"),
+        ),
+    }
 }
 
 async fn post_buy_component(
@@ -154,13 +262,13 @@ async fn post_buy_component(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, format!("invalid json: {err}")),
     };
 
-    let (cost, ships_remaining) = {
+    let (cost, ships_remaining, summary) = {
         let mut guard = ctx.state.lock().await;
         if let Some(resp) = try_consume_token(&mut guard) {
             return resp;
         }
         match buy_component(&mut guard.game, &id, req.count) {
-            Ok(cost) => (cost, guard.game.ships),
+            Ok(cost) => (cost, guard.game.ships, make_state_summary(&guard)),
             Err(err) => return map_domain_error(err),
         }
     };
@@ -179,6 +287,7 @@ async fn post_buy_component(
             count: req.count,
             cost,
             ships_remaining,
+            summary,
         }),
     )
         .into_response()
@@ -188,13 +297,13 @@ async fn post_buy_upgrade(
     State(ctx): State<AppContext>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let (cost, ships_remaining) = {
+    let (cost, ships_remaining, summary) = {
         let mut guard = ctx.state.lock().await;
         if let Some(resp) = try_consume_token(&mut guard) {
             return resp;
         }
         match buy_upgrade(&mut guard.game, &id) {
-            Ok(cost) => (cost, guard.game.ships),
+            Ok(cost) => (cost, guard.game.ships, make_state_summary(&guard)),
             Err(err) => return map_domain_error(err),
         }
     };
@@ -213,6 +322,7 @@ async fn post_buy_upgrade(
             count: 1,
             cost,
             ships_remaining,
+            summary,
         }),
     )
         .into_response()
@@ -228,13 +338,13 @@ async fn post_resolve_incident(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, format!("invalid json: {err}")),
     };
 
-    let outcome = {
+    let (outcome, summary) = {
         let mut guard = ctx.state.lock().await;
         if let Some(resp) = try_consume_token(&mut guard) {
             return resp;
         }
         match resolve_incident(&mut guard.game, &id, &req.action) {
-            Ok(outcome) => outcome,
+            Ok(outcome) => (outcome, make_state_summary(&guard)),
             Err(err) => return map_domain_error(err),
         }
     };
@@ -254,6 +364,7 @@ async fn post_resolve_incident(
             action: outcome.action,
             resolved: outcome.resolved,
             message: outcome.message,
+            summary,
         }),
     )
         .into_response()
@@ -272,9 +383,25 @@ async fn get_events_stream(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+async fn post_mcp_http(
+    State(ctx): State<AppContext>,
+    body: axum::body::Bytes,
+) -> Response {
+    let raw = String::from_utf8_lossy(&body);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "empty MCP request body");
+    }
+    match handle_message_direct(&ctx, trimmed).await {
+        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
 pub fn build_router(ctx: AppContext) -> Router {
     Router::new()
         .route("/v1/state", get(get_state))
+        .route("/v1/history", get(get_history))
         .route("/v1/commit", post(post_commit))
         .route("/v1/components/{id}/buy", post(post_buy_component))
         .route("/v1/upgrades/{id}/buy", post(post_buy_upgrade))
@@ -282,6 +409,29 @@ pub fn build_router(ctx: AppContext) -> Router {
         .route("/v1/events/stream", get(get_events_stream))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(ctx)
+}
+
+pub fn build_mcp_router(ctx: AppContext) -> Router {
+    Router::new()
+        .route("/mcp", post(post_mcp_http))
+        .layer(DefaultBodyLimit::max(MAX_MESSAGE_BYTES))
+        .with_state(ctx)
+}
+
+pub async fn serve_mcp_http(
+    port: u16,
+    ctx: AppContext,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = TcpListener::bind(addr).await?;
+    info!("MCP Streamable HTTP endpoint listening on http://{addr}/mcp");
+    let app = build_mcp_router(ctx);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.wait_for(|shutdown| *shutdown).await;
+        })
+        .await
 }
 
 pub fn bind_unix_socket(socket_path: &Path) -> std::io::Result<UnixListener> {
@@ -371,10 +521,15 @@ mod tests {
             game,
             RateLimiter::new(10.0, 0.0),
         )));
+        let storage = Arc::new(Mutex::new(Storage::open_in_memory()?));
         let (events_tx, _) = broadcast::channel(32);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let ctx = AppContext { state, events_tx };
+        let ctx = AppContext {
+            state,
+            storage,
+            events_tx,
+        };
         let sock_for_task = sock_path.clone();
         let server_handle =
             tokio::spawn(async move { serve_unix(listener, &sock_for_task, ctx, shutdown_rx).await });
@@ -386,6 +541,18 @@ mod tests {
         let (st, json) = send_unix(&sock_path, Method::POST, "/v1/commit", None).await?;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(json["delta_ships"], 1.0);
+        assert_eq!(json["commits"], 1);
+
+        let (st, json) = send_unix(
+            &sock_path,
+            Method::POST,
+            "/v1/commit",
+            Some(r#"{"count":2}"#),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(json["commits"], 2);
+        assert_eq!(json["delta_ships"], 2.0);
 
         let (st, _) = send_unix(
             &sock_path,
@@ -433,11 +600,9 @@ mod tests {
         .await?;
         assert_eq!(st, StatusCode::BAD_REQUEST);
 
-        // Drain remaining 3 tokens then expect 429 Too Many Requests.
-        for _ in 0..3 {
-            let (st, _) = send_unix(&sock_path, Method::GET, "/v1/state", None).await?;
-            assert_eq!(st, StatusCode::OK);
-        }
+        // Drain remaining token then expect 429 Too Many Requests.
+        let (st, _) = send_unix(&sock_path, Method::GET, "/v1/state", None).await?;
+        assert_eq!(st, StatusCode::OK);
         let (st, _) = send_unix(&sock_path, Method::GET, "/v1/state", None).await?;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
 

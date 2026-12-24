@@ -36,6 +36,9 @@ enum Commands {
         /// Override SQLite database path.
         #[arg(long)]
         db: Option<PathBuf>,
+        /// Optional localhost port to serve Streamable HTTP MCP at `http://127.0.0.1:<PORT>/mcp`.
+        #[arg(long)]
+        mcp_port: Option<u16>,
     },
     /// Run the interactive terminal dashboard and manual control UI.
     Tui,
@@ -43,8 +46,18 @@ enum Commands {
     Mcp,
     /// Show current factory state, pipeline throughput, and active incidents.
     Status,
-    /// Manually commit and ship software (consumes 1 rate-limit token).
-    Commit,
+    /// Show time-series history of cumulative ships and throughput.
+    History {
+        /// Maximum number of latest data points to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Manually commit and ship software (consumes 1 rate-limit token per commit).
+    Commit {
+        /// Maximum number of commits to execute (capped by available rate-limit tokens).
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+    },
     /// Buy one or more factory components.
     Buy {
         /// Component ID (e.g. 01_linter, 02_ci_runner).
@@ -88,7 +101,7 @@ async fn main() -> ExitCode {
     let client = UnixClient::from_optional_path(cli.socket.clone());
 
     match cli.command {
-        Commands::Daemon { db } => match daemon::run(cli.socket, db).await {
+        Commands::Daemon { db, mcp_port } => match daemon::run(cli.socket, db, mcp_port).await {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 error!("Fatal error: {err}");
@@ -110,7 +123,12 @@ async fn main() -> ExitCode {
             }
         },
         Commands::Status => finish_client(client::cli::run_status(&client, json).await),
-        Commands::Commit => finish_client(client::cli::run_commit(&client, json).await),
+        Commands::History { limit } => {
+            finish_client(client::cli::run_history(&client, limit, json).await)
+        }
+        Commands::Commit { count } => {
+            finish_client(client::cli::run_commit(&client, count, json).await)
+        }
         Commands::Buy { id, count } => {
             finish_client(client::cli::run_buy(&client, &id, count, json).await)
         }

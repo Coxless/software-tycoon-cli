@@ -6,8 +6,10 @@ use thiserror::Error;
 
 use crate::daemon::ensure_private_parent_dir;
 use crate::domain::GameState;
+use crate::domain::state::HistoryPoint;
 
 pub const SCHEMA_VERSION: i64 = 1;
+pub const MAX_HISTORY_ROWS: usize = 2000;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -32,6 +34,12 @@ impl Storage {
         Self::init(conn)
     }
 
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
     fn init(conn: Connection) -> Result<Self, StorageError> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -42,6 +50,15 @@ impl Storage {
                  schema_version INTEGER NOT NULL,
                  payload TEXT NOT NULL,
                  updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS metrics_history (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 ts INTEGER NOT NULL,
+                 elapsed_secs REAL NOT NULL,
+                 total_ships REAL NOT NULL,
+                 ships REAL NOT NULL,
+                 effective_sps REAL NOT NULL,
+                 incident_count INTEGER NOT NULL
              );",
         )?;
         Ok(Self { conn })
@@ -100,6 +117,61 @@ impl Storage {
                 Ok(Some(state))
             }
         }
+    }
+
+    pub fn record_history(&mut self, point: &HistoryPoint) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO metrics_history (ts, elapsed_secs, total_ships, ships, effective_sps, incident_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                point.ts,
+                point.elapsed_secs,
+                point.total_ships,
+                point.ships,
+                point.effective_sps,
+                i64::from(point.incident_count),
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM metrics_history
+             WHERE id NOT IN (
+                 SELECT id FROM metrics_history ORDER BY id DESC LIMIT ?1
+             )",
+            params![MAX_HISTORY_ROWS as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_history(&self, limit: usize) -> Result<Vec<HistoryPoint>, StorageError> {
+        let bounded = limit.clamp(1, MAX_HISTORY_ROWS) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT ts, elapsed_secs, total_ships, ships, effective_sps, incident_count
+             FROM (
+                 SELECT id, ts, elapsed_secs, total_ships, ships, effective_sps, incident_count
+                 FROM metrics_history
+                 ORDER BY id DESC
+                 LIMIT ?1
+             )
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![bounded], |row| {
+            let inc_raw: i64 = row.get(5)?;
+            Ok(HistoryPoint {
+                ts: row.get(0)?,
+                elapsed_secs: row.get(1)?,
+                total_ships: row.get(2)?,
+                ships: row.get(3)?,
+                effective_sps: row.get(4)?,
+                incident_count: u32::try_from(inc_raw.max(0)).unwrap_or(0),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 
@@ -179,6 +251,26 @@ mod tests {
         assert_eq!(state.recent_logs.len(), MAX_LOG_ENTRIES);
         assert_eq!(state.active_incidents.len(), MAX_ACTIVE_INCIDENTS);
         assert_eq!(state.active_incidents[0].id, "inc_10000");
+        Ok(())
+    }
+
+    #[test]
+    fn history_roundtrips_in_chronological_order() -> Result<(), Box<dyn std::error::Error>> {
+        let mut storage = Storage::open_in_memory()?;
+        for i in 0..5u32 {
+            storage.record_history(&HistoryPoint {
+                ts: 1_700_000_000 + i64::from(i),
+                elapsed_secs: f64::from(i) * 5.0,
+                total_ships: f64::from(i) * 100.0,
+                ships: f64::from(i) * 50.0,
+                effective_sps: f64::from(i) * 10.0,
+                incident_count: i % 2,
+            })?;
+        }
+        let points = storage.load_history(3)?;
+        assert_eq!(points.len(), 3);
+        assert!((points[0].elapsed_secs - 10.0).abs() < 1e-9);
+        assert!((points[2].total_ships - 400.0).abs() < 1e-9);
         Ok(())
     }
 }

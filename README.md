@@ -2,6 +2,9 @@
 
 AIエージェント・スクリプト操作前提のターミナル放置・開発工場経営シミュレーション（Rust 製シングルバイナリ）。
 
+> **注意**: このリポジトリはコンセプト実証（PoC）を目的としたものであり、本番利用は想定していません。
+> 実装やアイデアにピンときた方は、ぜひ自由にコピー・改変・発展させてください（MIT ライセンス）。
+
 バックグラウンドデーモン（`st daemon`）が Unix ドメインソケット上でゲーム状態を管理し、CLI / TUI / 自作スクリプト / MCP サーバーのすべてが単一デーモンを共有します。
 
 詳細な設計仕様は [DESIGN.md](./DESIGN.md) を参照してください。
@@ -63,11 +66,12 @@ st buy 01_linter 1
 
 | コマンド | 説明 |
 | :--- | :--- |
-| `st daemon [--db <PATH>]` | バックグラウンドで工場を稼働させるデーモンを起動 |
-| `st tui` | パイプライン監視・手動操作用 TUI を起動 |
+| `st daemon [--db <PATH>] [--mcp-port <PORT>]` | バックグラウンドで工場を稼働させるデーモンを起動（`--mcp-port` 指定時は `http://127.0.0.1:<PORT>/mcp` も同時公開） |
+| `st tui` | パイプライン監視・累計出荷数グラフ・手動操作用 TUI を起動 |
 | `st mcp` | AI エージェント向け MCP サーバー（stdio JSON-RPC 2.0）を起動 |
-| `st status` | 出荷数、SpS、部品、アップグレード、障害状況を表示 |
-| `st commit` | 手動コミットして出荷（レート制限トークンを 1 消費） |
+| `st status` | 出荷数、SpS、部品（実効出力/容量含む）、アップグレード、障害状況を表示 |
+| `st history [--limit <N>]` | 経過時間ごとの累計出荷数・SpS・障害件数の時系列履歴を表示 |
+| `st commit [--count <N>]` | 手動コミットして出荷（利用可能なレート制限トークンを最大 `count` 消費） |
 | `st buy <id> [count]` | 部品を購入（`count` 省略時は `1`） |
 | `st upgrade <id>` | アップグレードを購入 |
 | `st hotfix <incident_id> <action>` | 発生中のインシデントに対処（`clear_cache` / `rollback` / `rerun_tests`） |
@@ -90,11 +94,27 @@ st buy 01_linter 1
 
 ---
 
-## MCP サーバー (`st mcp`)
+## MCP サーバー (`st mcp` / `st daemon --mcp-port`)
 
-`st mcp` は `stdio` 上の JSON-RPC 2.0 サーバーとして動作します。先に `st daemon` を起動しておく必要があります。
+MCP は **stdio**（`st mcp`）と **Streamable HTTP**（`st daemon --mcp-port <PORT>`）の両方に対応しています。
 
-### 設定例
+### 設定例（Streamable HTTP: daemon と同時起動）
+
+```bash
+st daemon --mcp-port 3847
+```
+
+```json
+{
+  "mcpServers": {
+    "software-tycoon": {
+      "url": "http://127.0.0.1:3847/mcp"
+    }
+  }
+}
+```
+
+### 設定例（stdio: 別プロセスで起動）
 
 ```json
 {
@@ -108,11 +128,12 @@ st buy 01_linter 1
 ```
 
 ### 提供 Tools
-- `get_factory_status` — 現在の工場状態（簡潔な JSON）
-- `ship_commit` — 手動コミットを実行
-- `buy_component` — 部品を購入（`id`, `count`）
-- `upgrade_component` — アップグレードを購入（`id`）
-- `resolve_incident` — インシデントに対処（`incident_id`, `action`）
+- `get_factory_status` — 現在の工場状態（部品の実効出力/容量を含む簡潔な JSON）
+- `get_history` — 経過時間ごとの累計出荷数・SpS・障害件数の時系列履歴（`limit`）
+- `ship_commit` — 手動コミットを実行（`count` で複数まとめて実行可能）
+- `buy_component` — 部品を購入（`id`, `count`、更新後サマリー付き）
+- `upgrade_component` — アップグレードを購入（`id`、更新後サマリー付き）
+- `resolve_incident` — インシデントに対処（`incident_id`, `action`、更新後サマリー付き）
 
 ### 提供 Resources
 - `factory://logs/recent` — 直近のビルドログ（最新20件）
@@ -163,3 +184,9 @@ cargo test
 ```
 
 `unsafe` は禁止されており、Clippy で `unwrap_used` / `expect_used` が deny 設定されています。
+
+---
+
+## ライセンス
+
+[MIT License](./LICENSE) — 自由に複製・改変・再配布・発展させてください。

@@ -61,9 +61,9 @@ impl IncidentKind {
 
     pub fn summary(self) -> &'static str {
         match self {
-            Self::FlakyTest => "CI Queue Saturation / Flaky Test Detected",
-            Self::BreakingChange => "Dependency Breaking Change Failed Production Build",
-            Self::CacheCorruption => "Build Cache Checksum Mismatch / Poisoned Artifact",
+            Self::FlakyTest => "Intermittent CI Pipeline Failure",
+            Self::BreakingChange => "Production Build Aborted (Critical Error)",
+            Self::CacheCorruption => "Artifact Integrity Check Failed",
         }
     }
 
@@ -71,15 +71,15 @@ impl IncidentKind {
         match self {
             Self::FlakyTest => format!(
                 "[{incident_id}] WARN ci-runner: test suite `integration::deploy_pipeline` timed out on attempt 1/3.\n\
-                 Non-deterministic socket race observed in mock registry. Suggested action: rerun_tests."
+                 Non-deterministic socket race observed in mock registry; second run passed locally."
             ),
             Self::BreakingChange => format!(
                 "[{incident_id}] CRIT build: crate `core-runtime v4.0.0` removed deprecated trait `ShipHook`.\n\
-                 error[E0405]: cannot find trait `ShipHook` in this scope. Recent lockfile bump suspected. Suggested action: rollback."
+                 error[E0405]: cannot find trait `ShipHook` in this scope. Recent lockfile bump detected in last deploy."
             ),
             Self::CacheCorruption => format!(
                 "[{incident_id}] WARN cache-daemon: sha256 mismatch on layer `/cache/cargo-target/deps-rel.tar`.\n\
-                 Linker aborted with truncated archive EOF. Suggested action: clear_cache."
+                 Linker aborted with truncated archive EOF while unpacking cached dependencies."
             ),
         }
     }

@@ -14,7 +14,7 @@ use tracing::info;
 
 use crate::daemon::game_loop::{DaemonState, EVENT_CHANNEL_CAPACITY, run_game_loop};
 use crate::daemon::rate_limit::RateLimiter;
-use crate::daemon::server::{AppContext, bind_unix_socket, serve_unix};
+use crate::daemon::server::{AppContext, bind_unix_socket, serve_mcp_http, serve_unix};
 use crate::daemon::storage::{Storage, StorageError};
 use crate::domain::GameState;
 
@@ -57,6 +57,7 @@ pub fn default_data_dir() -> PathBuf {
 pub async fn run(
     socket_path: Option<PathBuf>,
     db_path: Option<PathBuf>,
+    mcp_port: Option<u16>,
 ) -> Result<(), DaemonError> {
     let data_dir = default_data_dir();
     let socket_path = socket_path.unwrap_or_else(|| data_dir.join("st.sock"));
@@ -98,12 +99,26 @@ pub async fn run(
 
     let ctx = AppContext {
         state: shared_state,
+        storage: shared_storage,
         events_tx,
     };
+
+    let mcp_handle = mcp_port.map(|port| {
+        let mcp_ctx = ctx.clone();
+        let mcp_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = serve_mcp_http(port, mcp_ctx, mcp_shutdown).await {
+                tracing::error!("MCP HTTP server failed on port {port}: {err}");
+            }
+        })
+    });
 
     let serve_result = serve_unix(listener, &socket_path, ctx, shutdown_rx).await;
     let _ = shutdown_tx.send(true);
     let _ = loop_handle.await;
+    if let Some(handle) = mcp_handle {
+        let _ = handle.await;
+    }
 
     serve_result?;
     info!("Software Tycoon daemon exited cleanly.");
