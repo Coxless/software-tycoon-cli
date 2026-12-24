@@ -2,6 +2,7 @@ mod client;
 mod daemon;
 mod domain;
 mod mcp;
+mod tui;
 
 use std::io;
 use std::path::PathBuf;
@@ -36,6 +37,8 @@ enum Commands {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+    /// Run the interactive terminal dashboard and manual control UI.
+    Tui,
     /// Run the MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
     Mcp,
     /// Show current factory state, pipeline throughput, and active incidents.
@@ -72,13 +75,15 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(io::stderr)
-        .init();
-
     let cli = Cli::parse();
+    if !matches!(cli.command, Commands::Tui) {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(io::stderr)
+            .init();
+    }
+
     let json = cli.json;
     let client = UnixClient::from_optional_path(cli.socket.clone());
 
@@ -87,6 +92,13 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 error!("Fatal error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Tui => match tui::run(&client).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
                 ExitCode::FAILURE
             }
         },
