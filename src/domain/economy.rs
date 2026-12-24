@@ -425,4 +425,162 @@ mod tests {
         }
         assert_eq!(state.recent_logs.len(), MAX_LOG_ENTRIES);
     }
+
+    #[test]
+    fn incident_grace_period_protects_early_game() {
+        let mut state = GameState::new();
+        state.components.insert("01_linter".to_owned(), 1);
+        for _ in 0..100 {
+            let outcome = advance_tick(&mut state, 1.0);
+            if state.total_ships < 100.0 {
+                assert!(outcome.spawned_incident.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn orchestrator_base_roi_exceeds_coding_agent() {
+        let agent = find_component_def("04_coding_agent");
+        let orch = find_component_def("05_orchestrator");
+        assert!(agent.is_some() && orch.is_some());
+        if let (Some(agent), Some(orch)) = (agent, orch) {
+            let agent_roi = agent.base_sps / agent.base_cost;
+            let orch_roi = orch.base_sps / orch.base_cost;
+            assert!(
+                orch_roi > agent_roi,
+                "expected orchestrator ROI ({orch_roi:.4}) > coding agent ROI ({agent_roi:.4})"
+            );
+        }
+    }
+
+    fn simulate_strategy(mode: &str, target_total: f64, max_secs: usize) -> (usize, f64) {
+        let mut state = GameState::new();
+        let mut resolve_delay = 0usize;
+        let mut t = 0usize;
+
+        while t < max_secs && state.total_ships < target_total {
+            if mode == "smart_ai" && !state.active_incidents.is_empty() {
+                resolve_delay += 1;
+                if resolve_delay >= 3 {
+                    let inc_id = state.active_incidents[0].id.clone();
+                    let best_action = state.active_incidents[0].best_action.clone();
+                    let _ = resolve_incident(&mut state, &inc_id, &best_action);
+                    resolve_delay = 0;
+                }
+            } else {
+                resolve_delay = 0;
+            }
+
+            loop {
+                let metrics = compute_metrics(&state);
+                if mode == "naive_greedy" {
+                    let best = COMPONENT_CATALOG
+                        .iter()
+                        .filter(|def| def.base_sps > 0.0)
+                        .filter_map(|def| {
+                            let cost = component_cost(def.base_cost, state.owned(def.id)).ok()?;
+                            if state.ships + 1e-9 >= cost as f64 {
+                                Some((def.base_sps / (cost as f64), def.id))
+                            } else {
+                                None
+                            }
+                        })
+                        .max_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some((_, id)) = best
+                        && buy_component(&mut state, id, 1).is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+
+                // Buy high-impact upgrades when affordable
+                let mut bought = false;
+                for def in UPGRADE_CATALOG {
+                    if state.upgrades.contains(def.id) || state.ships + 1e-9 < def.cost as f64 {
+                        continue;
+                    }
+                    let should_buy = match def.id {
+                        "upg_fast_commit" => state.total_ships < 5_000.0,
+                        "upg_build_cache" => state.owned("02_ci_runner") >= 1,
+                        "upg_context_opt" => state.owned("04_coding_agent") >= 1,
+                        "upg_auto_tests" => mode == "capacity_aware",
+                        _ => false,
+                    };
+                    if should_buy && buy_upgrade(&mut state, def.id).is_ok() {
+                        bought = true;
+                        break;
+                    }
+                }
+                if bought {
+                    continue;
+                }
+
+                // Expand CI capacity when bottlenecked or queue grows
+                if metrics.raw_generation_sps > metrics.pipeline_capacity_sps * 0.9
+                    || state.build_queue > 5.0
+                {
+                    if buy_component(&mut state, "02_ci_runner", 1).is_ok() {
+                        continue;
+                    }
+                    break;
+                }
+
+                let agent_mult = upgrade_multiplier(&state, UpgradeEffect::AgentGenerationMultiplier);
+                let best = COMPONENT_CATALOG
+                    .iter()
+                    .filter(|def| def.base_sps > 0.0)
+                    .filter(|def| !(def.id == "01_linter" && state.owned(def.id) >= 3))
+                    .filter(|def| !(def.id == "06_self_healing" && state.owned(def.id) >= 2))
+                    .filter_map(|def| {
+                        let cost = component_cost(def.base_cost, state.owned(def.id)).ok()?;
+                        if state.ships + 1e-9 >= cost as f64 {
+                            let mult = if matches!(def.id, "04_coding_agent" | "05_orchestrator") {
+                                agent_mult
+                            } else {
+                                1.0
+                            };
+                            Some(((def.base_sps * mult) / (cost as f64), def.id))
+                        } else {
+                            None
+                        }
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, id)) = best
+                    && buy_component(&mut state, id, 1).is_ok()
+                {
+                    continue;
+                }
+                break;
+            }
+
+            let _ = advance_tick(&mut state, 1.0);
+            // Simulate light human/script commit rate (~1.5 commits/sec)
+            let metrics = compute_metrics(&state);
+            let commit_delta =
+                sanitize_finite(metrics.commit_power * metrics.incident_multiplier * 1.5, 0.0);
+            state.ships = sanitize_finite(state.ships + commit_delta, 0.0);
+            state.total_ships = sanitize_finite(state.total_ships + commit_delta, 0.0);
+            t += 1;
+        }
+
+        (t, state.total_ships)
+    }
+
+    #[test]
+    fn balance_rewards_bottleneck_and_incident_management() {
+        let target = 100_000.0;
+        let max_secs = 3_600;
+        let (naive_t, naive_total) = simulate_strategy("naive_greedy", target, max_secs);
+        let (cap_t, cap_total) = simulate_strategy("capacity_aware", target, max_secs);
+        let (ai_t, ai_total) = simulate_strategy("smart_ai", target, max_secs);
+
+        assert!(naive_t == max_secs && naive_total < target * 0.5);
+        assert!(cap_total >= target);
+        assert!(ai_total >= target);
+        assert!(
+            (cap_t as f64) >= (ai_t as f64) * 1.5,
+            "expected smart_ai ({ai_t}s) to be >= 1.5x faster than capacity_aware ({cap_t}s)"
+        );
+    }
 }

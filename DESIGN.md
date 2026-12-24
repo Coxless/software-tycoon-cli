@@ -174,6 +174,15 @@ AI エージェントが「テックリード / SRE（推論・方針転換・�
 2. ボトルネック比率と障害ペナルティを調整。
 3. AIエージェント（MCP接続）にプレイさせ、障害対応とボトルネック解消で大幅に短縮できることを検証する。
 
+#### 検証結果（`100,000` total ships / `1.5 commits/s`）
+| 戦略 | 結果 | 備考 |
+| :--- | :--- | :--- |
+| `naive_greedy` | 3600s で `18,330` (`mult=0.19`) | キュー詰まりと3重障害で停滞 |
+| `capacity_aware` | `1,223s` (`mult=0.42`) | 容量調整のみ。障害で減速 |
+| `smart_ai` | `558s` (`mult=1.00`) | 容量調整＋MCP障害対応（`capacity_aware` 比 **2.19倍速**） |
+
+この条件は `src/domain/economy.rs` の単体テスト（`balance_rewards_bottleneck_and_incident_management`）で回帰検証しています。
+
 ---
 
 ## 6. 堅牢性・メモリ安全・クラッシュ対策（必須要件）
@@ -189,7 +198,8 @@ AI エージェントが「テックリード / SRE（推論・方針転換・�
 
 ## 7. 実装ロードマップ（MVP）
 
-1. **Step 1:** `domain/` と `daemon/`（固定tick + SQLite WAL + ボトルネック計算 + UnixソケットAPI + レートリミット）を実装。
-2. **Step 2:** `client/`（`st status --json`, `st commit`, `st buy`, `st upgrade`, `st hotfix`）を実装し、スクリプトから動作確認。
-3. **Step 3:** `mcp/`（`st mcp`）を実装し、AIエージェントからツール呼び出し・インシデントログ読み取りができることを確認。
-4. **Step 4:** `tui/`（`st tui`）を実装し、パイプライン監視画面・手動操作画面・パニック復旧フックを追加。
+1. [x] **Step 1:** `domain/` と `daemon/`（固定tick + SQLite WAL + ボトルネック計算 + UnixソケットAPI + レートリミット）を実装。
+2. [x] **Step 2:** `client/`（`st status --json`, `st commit`, `st buy`, `st upgrade`, `st hotfix`, `st events --stream`）を実装し、スクリプトから動作確認。
+3. [x] **Step 3:** `mcp/`（`st mcp`）を実装し、AIエージェントからツール呼び出し・インシデントログ読み取りができることを確認。
+4. [x] **Step 4:** `tui/`（`st tui`）を実装し、パイプライン監視画面・手動操作画面・パニック復旧フックを追加。
+5. [x] **Balance & Docs:** シミュレーションベースのバランス調整と `README.md` / `DESIGN.md` 整備。

@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::domain::state::GameState;
 
 pub const MAX_ACTIVE_INCIDENTS: usize = 3;
-pub const INCIDENT_SPAWN_PROB_PER_SEC: f64 = 0.015;
+pub const INCIDENT_SPAWN_PROB_PER_SEC: f64 = 0.014;
+pub const INCIDENT_GRACE_MIN_COMPONENTS: u32 = 3;
+pub const INCIDENT_GRACE_MIN_TOTAL_SHIPS: f64 = 100.0;
 pub const INCIDENT_ACTIONS: &[&str] = &["clear_cache", "rollback", "rerun_tests"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +54,7 @@ impl IncidentKind {
     pub fn base_penalty(self) -> f64 {
         match self {
             Self::FlakyTest => 0.25,
-            Self::BreakingChange => 0.45,
+            Self::BreakingChange => 0.50,
             Self::CacheCorruption => 0.30,
         }
     }
@@ -121,9 +123,11 @@ pub fn maybe_spawn_incident(state: &mut GameState, dt_secs: f64) -> Option<Incid
     if state.active_incidents.len() >= MAX_ACTIVE_INCIDENTS {
         return None;
     }
-    // Avoid punishing brand-new factories before any automated component is purchased.
+    // Avoid punishing brand-new factories during the initial onboarding phase.
     let total_owned: u32 = state.components.values().copied().fold(0u32, u32::saturating_add);
-    if total_owned == 0 && state.total_ships < 25.0 {
+    if total_owned < INCIDENT_GRACE_MIN_COMPONENTS
+        && state.total_ships < INCIDENT_GRACE_MIN_TOTAL_SHIPS
+    {
         return None;
     }
 
